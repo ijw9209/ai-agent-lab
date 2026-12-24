@@ -6,6 +6,7 @@
   "scripts": {
     "day01": "tsx src/day01/index.ts",
     "day02": "tsx src/day02/index.ts",
+    "day03": "tsx src/day03/index.ts",
     "models": "tsx src/models.ts",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck"
