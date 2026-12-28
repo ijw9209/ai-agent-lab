@@ -16,3 +16,4 @@ dist/
 .DS_Store
 Thumbs.db
 AGENTS.md
+src/day04/.conversation-summary.local.json
