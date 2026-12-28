@@ -7,6 +7,8 @@
     "day01": "tsx src/day01/index.ts",
     "day02": "tsx src/day02/index.ts",
     "day03": "tsx src/day03/index.ts",
+    "day04": "tsx src/day04/index.ts --api",
+    "day04:local": "tsx src/day04/index.ts --local",
     "models": "tsx src/models.ts",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck"
