@@ -17,3 +17,6 @@ dist/
 Thumbs.db
 AGENTS.md
 src/day04/.conversation-summary.local.json
+
+.cursor/
+.serena/
