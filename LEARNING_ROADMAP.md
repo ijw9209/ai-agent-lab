@@ -24,7 +24,7 @@
 | Day 03 | Prompt Engineering | Structured Prompt, Zero-shot, Few-shot, JSON 검증, Prompt Injection, Template | 완료 |
 | Day 04 | Context Engineering & Conversation Memory | Stateless, History, Full History, Sliding Window, Summarization, Memory 관리 | 완료 |
 | Day 05 | Streaming & Response Handling | Non-Streaming, Streaming, SSE Event, Delta, TTFT, Cancellation, Memory 연동 | 완료 |
-| Day 06 | 다음 학습 주제 | 기존 커리큘럼의 선수 개념과 Day 05 연결 관계를 확인한 뒤 확정 | 대기 |
+| Day 06 | Model Comparison & Reliability | 모델 비교, Timeout/Deadline, Retry/Backoff, 오류 분류, Budget Guard, 공통 LLM Client | 코드 구현 및 로컬 검증 완료; 실제 API/학습 평가 대기 |
 
 > Day 06 이후의 세부 주제와 순서는 학습 대화에서 기존 로드맵을 확인한 후 확정한다. 확인되지 않은 주제를 이미 확정된 커리큘럼처럼 취급하지 않는다.
 

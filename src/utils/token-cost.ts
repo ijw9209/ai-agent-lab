@@ -11,6 +11,11 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
     cachedInput: 0.01,
     output: 0.5,
   },
+  "gpt-6.2-sol": {
+    input: 2.0,
+    cachedInput: 0.1,
+    output: 10.0,
+  },
 };
 
 export interface UsageLike {
@@ -65,7 +70,9 @@ function assertValidTokenValue(name: string, value: number): void {
 function assertValidPricing(model: string, pricing: ModelPricing): void {
   for (const [name, value] of Object.entries(pricing)) {
     if (!Number.isFinite(value) || value < 0) {
-      throw new RangeError(`${model} ${name} price must be finite and non-negative`);
+      throw new RangeError(
+        `${model} ${name} price must be finite and non-negative`,
+      );
     }
   }
 }
@@ -88,7 +95,8 @@ export function normalizeUsage(usage: UsageLike): NormalizedTokenUsage {
     throw new RangeError("reasoning_tokens cannot exceed output_tokens");
   }
 
-  const totalTokens = usage.total_tokens ?? usage.input_tokens + usage.output_tokens;
+  const totalTokens =
+    usage.total_tokens ?? usage.input_tokens + usage.output_tokens;
 
   assertValidTokenValue("total_tokens", totalTokens);
 
