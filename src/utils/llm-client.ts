@@ -13,11 +13,23 @@ import {
   type NormalizedTokenUsage,
   type UsageLike,
 } from "./token-cost.js";
+import {
+  isExactMatch,
+  StreamingResponseAccumulator,
+  type StreamingStatus,
+} from "./streaming-response.js";
+
+export interface LLMInputMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export type LLMRequestInput = string | readonly LLMInputMessage[];
 
 export interface LLMRequestOptions {
   model: string;
   instructions: string;
-  input: string;
+  input: LLMRequestInput;
   maxOutputTokens: number;
   estimatedInputTokens: number;
   timeoutMs: number;
@@ -45,6 +57,48 @@ export interface LLMTransport {
   ): Promise<LLMTransportResponse>;
 }
 
+export interface LLMStreamOutputItem {
+  type: string;
+  content?: readonly { type: string; text?: string }[] | null;
+}
+
+export interface LLMStreamResponseLike {
+  model?: string | null;
+  status?: string | null;
+  output?: readonly LLMStreamOutputItem[] | null;
+  usage?: UsageLike | null;
+  error?: { code?: string | null; message?: string | null } | null;
+  incomplete_details?: { reason?: string | null } | null;
+}
+
+export type LLMStreamEvent =
+  | {
+      type:
+        | "response.created"
+        | "response.in_progress"
+        | "response.completed"
+        | "response.incomplete"
+        | "response.failed";
+      response: LLMStreamResponseLike;
+    }
+  | {
+      type: "response.output_text.delta";
+      delta: string;
+    }
+  | { type: "error"; code?: string | null; message?: string | null }
+  | { type: string };
+
+export interface LLMStreamingTransport {
+  execute(
+    request: LLMRequestOptions,
+    signal: AbortSignal,
+  ): Promise<AsyncIterable<LLMStreamEvent>>;
+}
+
+export interface LLMStreamExecuteOptions {
+  onDelta?: (delta: string) => void;
+}
+
 export type LLMErrorCategory =
   | "invalid-request"
   | "authentication"
@@ -65,6 +119,7 @@ export type LLMRequestStatus =
   | "timeout"
   | "deadline-exceeded"
   | "cancelled"
+  | "interrupted"
   | "budget-blocked";
 
 export type LLMFailureStage =
@@ -75,6 +130,8 @@ export type LLMFailureStage =
   | "transport-request"
   | "transport"
   | "model-response"
+  | "response-validation"
+  | "stream-callback"
   | "backoff";
 
 export interface LLMErrorDiagnostics {
@@ -96,7 +153,8 @@ export interface LLMAttemptRecord {
     | "failed"
     | "timeout"
     | "deadline-exceeded"
-    | "cancelled";
+    | "cancelled"
+    | "interrupted";
   latencyMs: number;
   errorCategory: LLMErrorCategory | null;
   backoffMs: number;
@@ -141,14 +199,36 @@ export type LLMRequestResult =
       responseText: string;
     })
   | (LLMResultBase & {
-      status: "failed" | "timeout" | "deadline-exceeded" | "cancelled" | "budget-blocked";
+      status:
+        | "failed"
+        | "timeout"
+        | "deadline-exceeded"
+        | "cancelled"
+        | "interrupted"
+        | "budget-blocked";
       completed: false;
       responseStatus: "failed" | null;
       responseText: string | null;
     });
 
+export interface LLMStreamMetrics {
+  streamingStatus: StreamingStatus;
+  eventCount: number;
+  deltaCount: number;
+  accumulatedText: string;
+  finalText: string | null;
+  exactMatch: boolean | null;
+  firstTextLatencyMs: number | null;
+  outputDelivered: boolean;
+}
+
+export type LLMStreamRequestResult = LLMRequestResult & {
+  stream: LLMStreamMetrics;
+};
+
 export interface LLMClientOptions {
   transport: LLMTransport;
+  streamingTransport?: LLMStreamingTransport;
   budgetUsd: number;
   pricingTable?: Record<string, ModelPricing>;
   random?: () => number;
@@ -185,18 +265,43 @@ export function estimateRequestCost(
   return estimated;
 }
 
+function assertValidInput(input: LLMRequestInput): void {
+  if (typeof input === "string") {
+    if (input.trim().length === 0) {
+      throw new TypeError("instructions and input must be non-empty strings");
+    }
+    return;
+  }
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new TypeError("input messages must be a non-empty array");
+  }
+  for (const message of input) {
+    if (
+      typeof message !== "object" ||
+      message === null ||
+      (message.role !== "user" && message.role !== "assistant") ||
+      typeof message.content !== "string" ||
+      message.content.trim().length === 0
+    ) {
+      throw new TypeError("input messages must contain a valid role and non-empty content");
+    }
+  }
+  if (input[input.length - 1]?.role !== "user") {
+    throw new TypeError("input messages must end with the current user message");
+  }
+}
+
 function assertValidRequest(request: LLMRequestOptions): void {
   if (typeof request.model !== "string" || request.model.trim().length === 0) {
     throw new TypeError("model must be a non-empty string");
   }
   if (
     typeof request.instructions !== "string" ||
-    request.instructions.trim().length === 0 ||
-    typeof request.input !== "string" ||
-    request.input.trim().length === 0
+    request.instructions.trim().length === 0
   ) {
     throw new TypeError("instructions and input must be non-empty strings");
   }
+  assertValidInput(request.input);
   if (!Number.isSafeInteger(request.maxOutputTokens) || request.maxOutputTokens <= 0) {
     throw new RangeError("maxOutputTokens must be a positive safe integer");
   }
@@ -475,6 +580,84 @@ function responseCost(
   } catch {
     return null;
   }
+}
+
+function extractStreamFinalText(
+  output: readonly LLMStreamOutputItem[] | null | undefined,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (!Array.isArray(output)) {
+    return { ok: false, reason: "최종 응답에 output 배열이 없습니다." };
+  }
+  let text = "";
+  for (const item of output) {
+    if (item.type === "reasoning") {
+      continue;
+    }
+    if (item.type !== "message" || !item.content) {
+      return {
+        ok: false,
+        reason: `구현 한계: 지원하지 않는 output item (${item.type})`,
+      };
+    }
+    for (const part of item.content) {
+      if (part.type !== "output_text" || typeof part.text !== "string") {
+        return {
+          ok: false,
+          reason: `구현 한계: 지원하지 않는 content part (${part.type})`,
+        };
+      }
+      text += part.text;
+    }
+  }
+  return { ok: true, text };
+}
+
+function isDeltaEvent(
+  event: LLMStreamEvent,
+): event is Extract<LLMStreamEvent, { type: "response.output_text.delta" }> {
+  return event.type === "response.output_text.delta" && "delta" in event;
+}
+
+function isResponseEvent(
+  event: LLMStreamEvent,
+): event is Extract<
+  LLMStreamEvent,
+  {
+    type:
+      | "response.created"
+      | "response.in_progress"
+      | "response.completed"
+      | "response.incomplete"
+      | "response.failed";
+  }
+> {
+  return (
+    event.type === "response.created" ||
+    event.type === "response.in_progress" ||
+    event.type === "response.completed" ||
+    event.type === "response.incomplete" ||
+    event.type === "response.failed"
+  );
+}
+
+function closeStreamIterator(
+  iterator: AsyncIterator<LLMStreamEvent> | null,
+): void {
+  if (!iterator?.return) {
+    return;
+  }
+  try {
+    void Promise.resolve(iterator.return()).catch(() => undefined);
+  } catch {
+    // Transport cleanup failures must not hide the original stream outcome.
+  }
+}
+
+function toOpenAIInput(input: LLMRequestInput): string | LLMInputMessage[] {
+  return typeof input === "string" ? input : input.map((message) => ({
+    role: message.role,
+    content: message.content,
+  }));
 }
 
 export function createLLMClient(options: LLMClientOptions) {
@@ -897,7 +1080,13 @@ export function createLLMClient(options: LLMClientOptions) {
   }
 
   function makeFailure(
-    status: "failed" | "timeout" | "deadline-exceeded" | "cancelled" | "budget-blocked",
+    status:
+      | "failed"
+      | "timeout"
+      | "deadline-exceeded"
+      | "cancelled"
+      | "interrupted"
+      | "budget-blocked",
     request: LLMRequestOptions,
     startedAt: number,
     history: LLMAttemptRecord[],
@@ -933,7 +1122,711 @@ export function createLLMClient(options: LLMClientOptions) {
     };
   }
 
-  return { execute, getBudgetSummary };
+  function emptyStreamMetrics(): LLMStreamMetrics {
+    return {
+      streamingStatus: "idle",
+      eventCount: 0,
+      deltaCount: 0,
+      accumulatedText: "",
+      finalText: null,
+      exactMatch: null,
+      firstTextLatencyMs: null,
+      outputDelivered: false,
+    };
+  }
+
+  async function executeStream(
+    request: LLMRequestOptions,
+    streamOptions: LLMStreamExecuteOptions = {},
+  ): Promise<LLMStreamRequestResult> {
+    const startedAt = performance.now();
+    const history: LLMAttemptRecord[] = [];
+    let response: LLMTransportResponse | null = null;
+    let errorCategory: LLMErrorCategory | null = null;
+    let lastStatus:
+      | "failed"
+      | "timeout"
+      | "deadline-exceeded"
+      | "cancelled"
+      | "interrupted"
+      | "budget-blocked" = "failed";
+    let latestUsage: NormalizedTokenUsage | null = null;
+    let requestCost = 0;
+    let totalBackoffMs = 0;
+    let reservedRemaining = 0;
+    let lastErrorDiagnostics: LLMErrorDiagnostics | null = null;
+    let streamMetrics = emptyStreamMetrics();
+
+    const finish = (result: LLMRequestResult): LLMStreamRequestResult => ({
+      ...result,
+      stream: streamMetrics,
+    });
+
+    try {
+      assertValidRequest(request);
+      requestCost = estimateRequestCost(
+        request.model,
+        request.estimatedInputTokens,
+        request.maxOutputTokens,
+        pricingTable,
+      );
+    } catch (error) {
+      return finish(
+        makeFailure(
+          request.signal?.aborted ? "cancelled" : "failed",
+          request,
+          startedAt,
+          history,
+          0,
+          null,
+          request.signal?.aborted ? "cancelled" : null,
+          error,
+          "request-validation",
+        ),
+      );
+    }
+    if (!options.streamingTransport) {
+      return finish(
+        makeFailure(
+          "failed",
+          request,
+          startedAt,
+          history,
+          0,
+          null,
+          "unknown",
+          new Error("Streaming transport is not configured"),
+          "transport",
+        ),
+      );
+    }
+    if (activeRequest) {
+      return finish(
+        makeFailure(
+          "failed",
+          request,
+          startedAt,
+          history,
+          0,
+          null,
+          "unknown",
+          new Error("Concurrent requests are not supported by this session budget guard"),
+          "budget-guard",
+        ),
+      );
+    }
+    activeRequest = true;
+    const maximumAttempts = request.maxRetries + 1;
+    const initialReservation = requestCost * maximumAttempts;
+    if (
+      knownSessionCost +
+        unconfirmedCostEstimate +
+        initialReservation >
+      options.budgetUsd + 1e-12
+    ) {
+      activeRequest = false;
+      return finish({
+        ...makeFailure(
+          "budget-blocked",
+          request,
+          startedAt,
+          history,
+          0,
+          null,
+          null,
+          new Error("Budget Guard blocked the request before transport execution"),
+          "budget-guard",
+        ),
+        estimatedCostUsd: null,
+      });
+    }
+    reservedRemaining = initialReservation;
+
+    const overallController = new AbortController();
+    let deadlineExpired = false;
+    let activeController: AbortController | null = null;
+    const deadlineTimer = setTimeout(() => {
+      deadlineExpired = true;
+      overallController.abort();
+      activeController?.abort();
+    }, request.overallTimeoutMs);
+    const onExternalAbort = () => {
+      activeController?.abort();
+      overallController.abort();
+    };
+    request.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+        if (request.signal?.aborted) {
+          lastStatus = "cancelled";
+          errorCategory = "cancelled";
+          break;
+        }
+        if (deadlineExpired || overallController.signal.aborted) {
+          lastStatus = "deadline-exceeded";
+          errorCategory = "deadline-exceeded";
+          break;
+        }
+        if (
+          attempt > 1 &&
+          knownSessionCost +
+            unconfirmedCostEstimate +
+            reservedRemaining >
+            options.budgetUsd + 1e-12
+        ) {
+          lastStatus = "budget-blocked";
+          errorCategory = null;
+          lastErrorDiagnostics = createLLMErrorDiagnostics(
+            new Error("Budget Guard blocked the next retry before transport execution"),
+            "budget-guard",
+          );
+          break;
+        }
+        lastStatus = "failed";
+        errorCategory = null;
+
+        const attemptStartedAt = performance.now();
+        const controller = new AbortController();
+        activeController = controller;
+        let abortReason: LLMAbortError["reason"] | null = null;
+        const currentAbortReason = (): LLMAbortError["reason"] | null => abortReason;
+        const abortForExternal = () => {
+          abortReason = "cancelled";
+          controller.abort();
+        };
+        const abortForDeadline = () => {
+          abortReason = "deadline-exceeded";
+          controller.abort();
+        };
+        if (request.signal?.aborted) abortForExternal();
+        else request.signal?.addEventListener("abort", abortForExternal, { once: true });
+        overallController.signal.addEventListener("abort", abortForDeadline, { once: true });
+        const timeoutTimer = setTimeout(() => {
+          abortReason = "timeout";
+          controller.abort();
+        }, request.timeoutMs);
+
+        const accumulator = new StreamingResponseAccumulator();
+        accumulator.start();
+        let outputDelivered = false;
+        let callbackFailed = false;
+        let iterator: AsyncIterator<LLMStreamEvent> | null = null;
+        let attemptStatus: LLMAttemptRecord["status"] = "failed";
+        let attemptCategory: LLMErrorCategory | null = null;
+        let attemptErrorPolicy: ReturnType<typeof classifyLLMError> | null = null;
+        let attemptErrorDiagnostics: LLMErrorDiagnostics | null = null;
+        let backoffMs = 0;
+        let attemptUsage: NormalizedTokenUsage | null = null;
+        let attemptCost: number | null = null;
+        let usageAccounted = false;
+        let streamModel: string | null = null;
+        let streamUsage: UsageLike | null = null;
+        let incompleteReason: string | null = null;
+        response = null;
+
+        const accountUsageOnce = () => {
+          if (usageAccounted) {
+            return;
+          }
+          usageAccounted = true;
+          attemptUsage = normalizedUsage(streamUsage);
+          latestUsage = attemptUsage;
+          attemptCost = responseCost(
+            streamModel ?? request.model,
+            streamUsage,
+            pricingTable,
+          );
+        };
+
+        try {
+          const pending = options.streamingTransport.execute(
+            request,
+            controller.signal,
+          );
+          const stream = await executeAbortably(
+            pending,
+            controller.signal,
+            () => new LLMAbortError(currentAbortReason() ?? "cancelled"),
+          );
+          iterator = stream[Symbol.asyncIterator]();
+          while (true) {
+            if (controller.signal.aborted) {
+              throw new LLMAbortError(currentAbortReason() ?? "cancelled");
+            }
+            const next = await executeAbortably(
+              iterator.next(),
+              controller.signal,
+              () => new LLMAbortError(currentAbortReason() ?? "cancelled"),
+            );
+            if (next.done) {
+              break;
+            }
+            const event = next.value;
+            if (accumulator.getResult().status !== "connecting" &&
+              accumulator.getResult().status !== "streaming") {
+              continue;
+            }
+            accumulator.recordEvent(event.type);
+            if (isDeltaEvent(event)) {
+              if (event.delta.length === 0) {
+                continue;
+              }
+              accumulator.appendDelta(event.delta);
+              try {
+                streamOptions.onDelta?.(event.delta);
+                outputDelivered = true;
+              } catch (callbackError) {
+                callbackFailed = true;
+                throw callbackError;
+              }
+              continue;
+            }
+            if (event.type === "error") {
+              const message =
+                "message" in event && typeof event.message === "string"
+                  ? event.message
+                  : "Stream error event";
+              accumulator.markError(message);
+              throw Object.assign(new Error(message), {
+                code: "code" in event ? event.code : undefined,
+              });
+            }
+            if (!isResponseEvent(event)) {
+              continue;
+            }
+            if (event.type === "response.created" || event.type === "response.in_progress") {
+              streamModel = event.response.model ?? streamModel;
+              continue;
+            }
+            streamModel = event.response.model ?? streamModel;
+            if (!usageAccounted) {
+              streamUsage = event.response.usage ?? streamUsage;
+            }
+            if (event.type === "response.completed") {
+              if (event.response.status !== "completed") {
+                accumulator.markError(
+                  `response.completed의 status가 예상과 다릅니다: ${event.response.status ?? "unknown"}`,
+                );
+                break;
+              }
+              const extraction = extractStreamFinalText(event.response.output);
+              if (extraction.ok) {
+                accumulator.complete(extraction.text);
+              } else {
+                accumulator.markError(extraction.reason);
+              }
+              break;
+            }
+            if (event.type === "response.incomplete") {
+              incompleteReason = event.response.incomplete_details?.reason ?? null;
+              accumulator.markIncomplete(incompleteReason);
+              break;
+            }
+            accumulator.markFailed(
+              event.response.error?.message ?? "Response failed",
+            );
+            break;
+          }
+
+          const streamingResult = accumulator.getResult();
+          if (
+            streamingResult.status === "connecting" ||
+            streamingResult.status === "streaming"
+          ) {
+            if (controller.signal.aborted) {
+              accumulator.cancel();
+            } else {
+              accumulator.markInterrupted();
+            }
+          }
+          const finished = accumulator.getResult();
+          streamMetrics = {
+            streamingStatus: finished.status,
+            eventCount: finished.eventCount,
+            deltaCount: finished.textDeltaCount,
+            accumulatedText: finished.accumulatedText,
+            finalText: finished.finalText,
+            exactMatch: isExactMatch(finished),
+            firstTextLatencyMs: finished.firstTextLatencyMs,
+            outputDelivered,
+          };
+          accountUsageOnce();
+          const outputText =
+            finished.finalText ?? finished.accumulatedText;
+          if (finished.status === "completed") {
+            response = {
+              model: streamModel ?? request.model,
+              status: "completed",
+              outputText,
+              usage: streamUsage,
+            };
+            attemptStatus = "completed";
+            errorCategory = null;
+          } else if (finished.status === "incomplete") {
+            response = {
+              model: streamModel ?? request.model,
+              status: "incomplete",
+              outputText,
+              usage: streamUsage,
+              incompleteReason,
+            };
+            attemptStatus = "incomplete";
+            errorCategory = null;
+          } else if (finished.status === "cancelled") {
+            const reason = currentAbortReason() ?? "cancelled";
+            attemptStatus =
+              reason === "timeout"
+                ? "timeout"
+                : reason === "deadline-exceeded"
+                  ? "deadline-exceeded"
+                  : "cancelled";
+            attemptCategory = reason;
+            errorCategory = reason;
+            lastStatus = attemptStatus;
+            attemptErrorPolicy = {
+              category: reason,
+              retryable: reason === "timeout" && !outputDelivered,
+              retryAfterMs: null,
+            };
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              new LLMAbortError(reason),
+              "transport-request",
+            );
+            response = {
+              model: streamModel ?? request.model,
+              status: "failed",
+              outputText,
+              usage: streamUsage,
+            };
+          } else if (finished.status === "interrupted") {
+            attemptStatus = "interrupted";
+            attemptCategory = "unknown";
+            errorCategory = "unknown";
+            lastStatus = "interrupted";
+            attemptErrorPolicy = {
+              category: "unknown",
+              retryable: !outputDelivered,
+              retryAfterMs: null,
+            };
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              new Error(finished.errorMessage ?? "Stream ended without a terminal event"),
+              "transport",
+            );
+            response = {
+              model: streamModel ?? request.model,
+              status: "failed",
+              outputText,
+              usage: streamUsage,
+            };
+          } else {
+            attemptErrorPolicy = classifyLLMError(
+              new Error(finished.errorMessage ?? "Streaming failed"),
+            );
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              new Error(finished.errorMessage ?? "Streaming failed"),
+              "model-response",
+            );
+            attemptStatus = "failed";
+            attemptCategory = attemptErrorPolicy.category;
+            errorCategory = attemptErrorPolicy.category;
+            response = {
+              model: streamModel ?? request.model,
+              status: "failed",
+              outputText,
+              usage: streamUsage,
+              error: { message: finished.errorMessage },
+            };
+          }
+        } catch (error) {
+          if (!usageAccounted) {
+            accountUsageOnce();
+          }
+          const streamingResult = accumulator.getResult();
+          if (
+            streamingResult.status === "connecting" ||
+            streamingResult.status === "streaming"
+          ) {
+            if (callbackFailed) {
+              accumulator.markError(
+                error instanceof Error ? error.message : "onDelta callback failed",
+              );
+            } else if (error instanceof LLMAbortError || abortReason !== null) {
+              accumulator.cancel();
+            } else {
+              accumulator.markError(
+                error instanceof Error ? error.message : "Streaming transport failed",
+              );
+            }
+          }
+          const finished = accumulator.getResult();
+          streamMetrics = {
+            streamingStatus: finished.status,
+            eventCount: finished.eventCount,
+            deltaCount: finished.textDeltaCount,
+            accumulatedText: finished.accumulatedText,
+            finalText: finished.finalText,
+            exactMatch: isExactMatch(finished),
+            firstTextLatencyMs: finished.firstTextLatencyMs,
+            outputDelivered,
+          };
+          response = {
+            model: streamModel ?? request.model,
+            status: "failed",
+            outputText: finished.accumulatedText,
+            usage: streamUsage,
+          };
+          if (callbackFailed) {
+            attemptStatus = "failed";
+            attemptCategory = "unknown";
+            errorCategory = "unknown";
+            lastStatus = "failed";
+            attemptErrorPolicy = {
+              category: "unknown",
+              retryable: false,
+              retryAfterMs: null,
+            };
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              error,
+              "stream-callback",
+            );
+          } else if (error instanceof LLMAbortError || currentAbortReason() !== null) {
+            const reason =
+              error instanceof LLMAbortError
+                ? error.reason
+                : currentAbortReason() ?? "cancelled";
+            attemptStatus =
+              reason === "timeout"
+                ? "timeout"
+                : reason === "deadline-exceeded"
+                  ? "deadline-exceeded"
+                  : "cancelled";
+            attemptCategory = reason;
+            errorCategory = reason;
+            attemptErrorPolicy = {
+              category: reason,
+              retryable: reason === "timeout" && !outputDelivered,
+              retryAfterMs: null,
+            };
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              error,
+              "transport-request",
+            );
+            lastStatus = attemptStatus;
+          } else {
+            const transportFailure =
+              error instanceof LLMTransportFailure ? error : null;
+            const originalError = transportFailure
+              ? transportFailure.originalError
+              : error;
+            attemptErrorPolicy = classifyLLMError(originalError);
+            attemptErrorDiagnostics = createLLMErrorDiagnostics(
+              originalError,
+              transportFailure?.stage ?? "transport",
+            );
+            attemptStatus =
+              attemptErrorPolicy.category === "timeout"
+                ? "timeout"
+                : attemptErrorPolicy.category === "cancelled"
+                  ? "cancelled"
+                  : "failed";
+            attemptCategory = attemptErrorPolicy.category;
+            errorCategory = attemptErrorPolicy.category;
+            if (attemptErrorPolicy.category === "timeout") lastStatus = "timeout";
+            else if (attemptErrorPolicy.category === "cancelled") lastStatus = "cancelled";
+          }
+        } finally {
+          closeStreamIterator(iterator);
+          clearTimeout(timeoutTimer);
+          request.signal?.removeEventListener("abort", abortForExternal);
+          overallController.signal.removeEventListener("abort", abortForDeadline);
+          activeController = null;
+        }
+
+        reservedRemaining = Math.max(0, reservedRemaining - requestCost);
+        if (attemptCost === null) {
+          unconfirmedCostRequestCount += 1;
+          unconfirmedCostEstimate += requestCost;
+        } else {
+          knownSessionCost += attemptCost;
+        }
+        history.push({
+          attempt,
+          status: attemptStatus,
+          latencyMs: performance.now() - attemptStartedAt,
+          errorCategory: attemptCategory,
+          backoffMs: 0,
+          usage: attemptUsage,
+          estimatedCostUsd: attemptCost,
+          errorDiagnostics: attemptErrorDiagnostics,
+        });
+        lastErrorDiagnostics = attemptErrorDiagnostics;
+
+        if (response?.status === "completed" || response?.status === "incomplete") {
+          break;
+        }
+        if (
+          lastStatus === "deadline-exceeded" ||
+          lastStatus === "cancelled" ||
+          lastStatus === "interrupted"
+        ) {
+          break;
+        }
+        if (outputDelivered || callbackFailed) {
+          break;
+        }
+
+        const classified = attemptErrorPolicy;
+        if (!classified?.retryable || attempt >= maximumAttempts) break;
+
+        const retryIndex = attempt - 1;
+        const capped =
+          request.baseDelayMs === 0
+            ? 0
+            : Math.min(
+                request.baseDelayMs * 2 ** retryIndex,
+                request.maxDelayMs,
+              );
+        const jittered = request.jitter ? random() * capped : capped;
+        if (!Number.isFinite(jittered) || jittered < 0 || jittered > capped) {
+          lastStatus = "failed";
+          errorCategory = "unknown";
+          lastErrorDiagnostics = createLLMErrorDiagnostics(
+            new Error("Injected jitter source returned a value outside 0..1"),
+            "backoff",
+          );
+          break;
+        }
+        backoffMs = Math.max(jittered, classified.retryAfterMs ?? 0);
+        if (
+          knownSessionCost +
+            unconfirmedCostEstimate +
+            reservedRemaining >
+          options.budgetUsd + 1e-12
+        ) {
+          lastStatus = "budget-blocked";
+          errorCategory = null;
+          lastErrorDiagnostics = createLLMErrorDiagnostics(
+            new Error("Budget Guard blocked the next retry before backoff"),
+            "budget-guard",
+          );
+          break;
+        }
+        history[history.length - 1]!.backoffMs = backoffMs;
+        const backoffStartedAt = performance.now();
+        try {
+          await waitForDelay(backoffMs, overallController.signal, () =>
+            new LLMAbortError(
+              request.signal?.aborted
+                ? "cancelled"
+                : deadlineExpired
+                  ? "deadline-exceeded"
+                  : "deadline-exceeded",
+            ),
+          );
+          totalBackoffMs += performance.now() - backoffStartedAt;
+        } catch (error) {
+          totalBackoffMs += performance.now() - backoffStartedAt;
+          const reason =
+            request.signal?.aborted
+              ? "cancelled"
+              : deadlineExpired || error instanceof LLMAbortError
+                ? "deadline-exceeded"
+                : "deadline-exceeded";
+          lastStatus = reason;
+          errorCategory = reason;
+          lastErrorDiagnostics = createLLMErrorDiagnostics(error, "backoff");
+          break;
+        }
+        response = null;
+        streamMetrics = emptyStreamMetrics();
+      }
+    } finally {
+      clearTimeout(deadlineTimer);
+      request.signal?.removeEventListener("abort", onExternalAbort);
+      activeRequest = false;
+    }
+
+    const finalCost = history.some((item) => item.estimatedCostUsd === null)
+      ? null
+      : history.reduce(
+      (total, item) => total + (item.estimatedCostUsd ?? 0),
+      0,
+    );
+    const finalStatus =
+      response?.status === "completed"
+        ? "completed"
+        : response?.status === "incomplete"
+          ? "incomplete"
+          : lastStatus;
+    const budgetStatus: "allowed" | "blocked" =
+      finalStatus === "budget-blocked" ? "blocked" : "allowed";
+    const base = {
+      requestModel: request.model,
+      responseModel: response?.model ?? null,
+      responseStatus: response?.status ?? null,
+      responseText: response?.outputText ?? (streamMetrics.accumulatedText || null),
+      totalLatencyMs: performance.now() - startedAt,
+      attemptCount: history.length,
+      retryCount: Math.max(0, history.length - 1),
+      totalBackoffMs,
+      usage: latestUsage,
+      estimatedCostUsd: history.length === 0 ? null : finalCost,
+      knownSessionEstimatedCostUsd: knownSessionCost,
+      unconfirmedCostEstimateUsd: unconfirmedCostEstimate,
+      unconfirmedCostRequestCount,
+      budgetUsd: options.budgetUsd,
+      budgetStatus,
+      errorCategory,
+      errorDiagnostics: lastErrorDiagnostics,
+      incompleteReason: response?.incompleteReason ?? null,
+      attemptHistory: history,
+    };
+    if (finalStatus === "completed" && response) {
+      return finish({
+        ...base,
+        status: "completed",
+        completed: true,
+        responseStatus: "completed",
+        responseText: response.outputText,
+      });
+    }
+    if (finalStatus === "incomplete" && response) {
+      return finish({
+        ...base,
+        status: "incomplete",
+        completed: false,
+        responseStatus: "incomplete",
+        responseText: response.outputText,
+      });
+    }
+    const failureStatus:
+      | "failed"
+      | "timeout"
+      | "deadline-exceeded"
+      | "cancelled"
+      | "interrupted"
+      | "budget-blocked" =
+      finalStatus === "timeout" ||
+      finalStatus === "deadline-exceeded" ||
+      finalStatus === "cancelled" ||
+      finalStatus === "interrupted" ||
+      finalStatus === "budget-blocked"
+        ? finalStatus
+        : "failed";
+    return finish({
+      ...base,
+      status: failureStatus,
+      completed: false,
+      responseStatus: response?.status === "failed" ? "failed" : null,
+      responseText:
+        response?.status === "failed"
+          ? response.outputText
+          : streamMetrics.accumulatedText || null,
+    });
+  }
+
+  return { execute, executeStream, getBudgetSummary };
 }
 
 export function createOpenAITransport(
@@ -960,7 +1853,7 @@ export function createOpenAITransport(
           {
             model: request.model,
             instructions: request.instructions,
-            input: request.input,
+            input: toOpenAIInput(request.input),
             max_output_tokens: request.maxOutputTokens,
             store: false,
             stream: false,
@@ -992,6 +1885,166 @@ export function createOpenAITransport(
             }
           : null,
       };
+    },
+  };
+}
+
+function isUsageLike(value: unknown): value is UsageLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "input_tokens" in value &&
+    "output_tokens" in value &&
+    typeof value.input_tokens === "number" &&
+    typeof value.output_tokens === "number"
+  );
+}
+
+function readOutputItems(value: unknown): readonly LLMStreamOutputItem[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const items: LLMStreamOutputItem[] = [];
+  for (const item of value) {
+    if (typeof item !== "object" || item === null || !("type" in item) || typeof item.type !== "string") {
+      continue;
+    }
+    const content =
+      "content" in item && Array.isArray(item.content)
+        ? item.content.flatMap((part: unknown) => {
+            if (typeof part !== "object" || part === null || !("type" in part) || typeof part.type !== "string") {
+              return [];
+            }
+            return [
+              {
+                type: part.type,
+                ...("text" in part && typeof part.text === "string" ? { text: part.text } : {}),
+              },
+            ];
+          })
+        : null;
+    items.push({ type: item.type, content });
+  }
+  return items;
+}
+
+function readEventResponse(event: object): LLMStreamResponseLike {
+  if (!("response" in event) || typeof event.response !== "object" || event.response === null) {
+    return {};
+  }
+  const response = event.response;
+  const usage =
+    "usage" in response && (response.usage === null || isUsageLike(response.usage))
+      ? response.usage
+      : null;
+  const error =
+    "error" in response && typeof response.error === "object" && response.error !== null
+      ? {
+          code:
+            "code" in response.error && typeof response.error.code === "string"
+              ? response.error.code
+              : null,
+          message:
+            "message" in response.error && typeof response.error.message === "string"
+              ? response.error.message
+              : null,
+        }
+      : null;
+  const incompleteReason =
+    "incomplete_details" in response &&
+    typeof response.incomplete_details === "object" &&
+    response.incomplete_details !== null &&
+    "reason" in response.incomplete_details &&
+    typeof response.incomplete_details.reason === "string"
+      ? response.incomplete_details.reason
+      : null;
+  return {
+    ...("model" in response && (typeof response.model === "string" || response.model === null)
+      ? { model: response.model }
+      : {}),
+    ...("status" in response && (typeof response.status === "string" || response.status === null)
+      ? { status: response.status }
+      : {}),
+    ...("output" in response ? { output: readOutputItems(response.output) } : {}),
+    usage,
+    error,
+    incomplete_details: { reason: incompleteReason },
+  };
+}
+
+function toLLMStreamEvent(event: { type: string }): LLMStreamEvent {
+  if (event.type === "response.output_text.delta") {
+    return {
+      type: "response.output_text.delta",
+      delta: "delta" in event && typeof event.delta === "string" ? event.delta : "",
+    };
+  }
+  if (
+    event.type === "response.created" ||
+    event.type === "response.in_progress" ||
+    event.type === "response.completed" ||
+    event.type === "response.incomplete" ||
+    event.type === "response.failed"
+  ) {
+    return {
+      type: event.type,
+      response: readEventResponse(event),
+    };
+  }
+  if (event.type === "error") {
+    return {
+      type: "error",
+      code: "code" in event && typeof event.code === "string" ? event.code : null,
+      message:
+        "message" in event && typeof event.message === "string" ? event.message : null,
+    };
+  }
+  return { type: event.type };
+}
+
+export function createOpenAIStreamingTransport(
+  assertApiExecutionAllowed: () => void,
+): LLMStreamingTransport {
+  let client: OpenAI | undefined;
+  return {
+    async execute(request, signal) {
+      try {
+        assertApiExecutionAllowed();
+      } catch (error) {
+        throw new LLMTransportFailure("api-execution-guard", error);
+      }
+      if (!client) {
+        try {
+          client = new OpenAI({ maxRetries: 0 });
+        } catch (error) {
+          throw new LLMTransportFailure("client-initialization", error);
+        }
+      }
+      try {
+        const stream = await client.responses.create(
+          {
+            model: request.model,
+            instructions: request.instructions,
+            input: toOpenAIInput(request.input),
+            max_output_tokens: request.maxOutputTokens,
+            store: false,
+            stream: true,
+          },
+          {
+            signal,
+            maxRetries: 0,
+          },
+        );
+        return {
+          async *[Symbol.asyncIterator]() {
+            for await (const event of stream) {
+              yield toLLMStreamEvent(event);
+            }
+          },
+        };
+      } catch (error) {
+        throw new LLMTransportFailure("transport-request", error);
+      }
     },
   };
 }
